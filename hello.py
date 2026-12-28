@@ -1,114 +1,91 @@
-
-import base64
-import hashlib
+#!/usr/bin/env python3
+# server.py —— 放到「目标」Linux 机器上运行，浏览器里得到一个真实远程 shell
+# 依赖：仅 Python 标准库（python3 自带）
+#
+# ⚠️ 安全说明：这是一个带共享密码鉴权的「真实 shell」，输入什么命令就在 Linux 上执行什么。
+#    只用于你自己控制的机器 / 沙箱 / 演示。务必：
+#      1) 修改 DEMO_SECRET 密码
+#      2) 只在局域网 / 本机使用，绝不暴露到公网（否则等于把 shell 交给别人）
+#      3) 更安全：改用 SSH 隧道访问（ssh -L 8000:127.0.0.1:8000 用户@IP -N）
 import http.server
 import json
 import hmac
 import os
-import random
-import subprocess
 import socket
+import subprocess
 import urllib.parse
 
-HOST = "0.0.0.0"   
-PORT = 8000
+# 默认只监听本机 127.0.0.1，配合 SSH 隧道使用（端口不对外暴露）。
+# 如果确实要在局域网直接访问，运行前设：HOST='0.0.0.0'（慎用，等于把 shell 暴露给局域网）
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8000"))
 
-
+# 访问密码：从环境变量 DEMO_SECRET 读取
 SECRET = os.environ.get("DEMO_SECRET", "demo123")
 
-# ---------- 在这里写你的「输入 -> 返回」规则 ----------
+# 当前工作目录：cd 状态由服务端保存（每条命令都在新子进程里跑，所以不能靠子进程记住）
+HOME = os.path.expanduser("~")
+CWD = HOME
+OLDPWD = HOME
+
+# ---------- shell 执行 ----------
 
 def run(cmd):
+    """在 CWD 下执行任意 shell 命令，合并 stdout/stderr 返回。"""
     try:
-        out = subprocess.check_output(cmd, shell=True, text=True, timeout=5)
-        return out.strip()
+        p = subprocess.run(
+            cmd, shell=True, text=True, capture_output=True, timeout=30, cwd=CWD
+        )
+        out = (p.stdout or "") + (p.stderr or "")
+        if out.strip():
+            return out.rstrip()
+        return f"(exit {p.returncode})"
+    except subprocess.TimeoutExpired:
+        return "(命令超时：已中断)"
     except Exception as e:
         return f"(执行失败: {e})"
 
-def who():
-    return (f"我是 Linux 主机：{socket.gethostname()}\n"
-            f"系统：{run('uname -a')}")
+def handle_cd(arg):
+    """在服务端持久化当前目录。"""
+    global CWD, OLDPWD
+    arg = arg.strip().strip('"').strip("'")
+    if not arg:
+        target = HOME
+    elif arg == "-":
+        target = OLDPWD
+    else:
+        raw = os.path.expanduser(arg)
+        target = raw if os.path.isabs(raw) else os.path.join(CWD, raw)
+    target = os.path.realpath(target)
+    if os.path.isdir(target):
+        OLDPWD, CWD = CWD, target
+        return ""
+    return f"bash: cd: {arg}: No such file or directory"
 
-def status():
-    return (f"【CPU】\n{run('top -bn1 | head -5')}\n\n"
-            f"【内存】\n{run('free -h')}\n\n"
-            f"【磁盘】\n{run('df -h /')}")
-
-def ip_addr():
-    return (f"局域网 IP：{run('hostname -I')}\n\n"
-            f"接口详情：\n{run('ip -br addr')}")
-
-HELP = (
-    "可用命令：\n"
-    "  时间 / time         Linux 当前时间\n"
-    "  你是谁 / who        主机名与系统\n"
-    "  状态 / status       CPU / 内存 / 磁盘\n"
-    "  负载 / uptime       运行时长与负载\n"
-    "  进程 / ps           内存占用 Top 进程\n"
-    "  端口 / port         正在监听的端口\n"
-    "  IP / ip            局域网 IP 与接口\n"
-    "  掷骰子 / dice        随机 1~6\n"
-    "  哈希:xxx            计算 SHA256\n"
-    "  编码:xxx            base64 编码\n"
-    "  解码:xxx            base64 解码\n"
-    "  大写:xxx / 小写:xxx  转换大小写\n"
-    "  反转:xxx            反转文本\n"
-    "  帮助 / help         显示本列表"
-)
+def display_cwd():
+    return "~" if CWD == HOME else CWD
 
 def respond(text):
     t = text.strip()
     if not t:
-        return "请输入命令，或点击下面的按钮。输入「帮助」查看全部。"
+        return "(空命令)"
+    # cd 需要持久化目录，单独处理；其余命令直接交给 Linux shell
+    if t == "cd" or t.startswith("cd "):
+        return handle_cd(t[2:].strip())
+    return run(t)
 
-    low = t.lower()
+def target_info():
+    return {
+        "host": socket.gethostname(),
+        "user": run("whoami") or "?",
+        "kernel": run("uname -r"),
+        "os": run("uname -o"),
+        "ip": run("hostname -I 2>/dev/null") or "127.0.0.1",
+        "uptime": run("uptime -p"),
+        "cwd": display_cwd(),
+    }
 
-    # ---- 无参数命令 ----
-    if low in ("时间", "time", "date"):
-        return run("date '+%Y-%m-%d %H:%M:%S %Z'")
-    if low in ("你是谁", "who", "身份"):
-        return who()
-    if low in ("状态", "status", "sys"):
-        return status()
-    if low in ("负载", "uptime"):
-        return run("uptime")
-    if low in ("进程", "ps"):
-        return run("ps aux --sort=-%mem | head -10")
-    if low in ("端口", "port"):
-        return run("ss -tlnp 2>/dev/null | head -20")
-    if low in ("ip", "地址"):
-        return ip_addr()
-    if low in ("掷骰子", "dice"):
-        return f"🎲 掷出：{random.randint(1, 6)}"
-    if low in ("帮助", "help", "?"):
-        return HELP
-
-    # ---- 带参数命令：格式「命令:内容」 ----
-    if ":" in t:
-        cmd, _, arg = t.partition(":")
-        cmd, arg = cmd.strip().lower(), arg.strip()
-        if not arg:
-            return f"请在「{cmd}:」后面输入内容，例如：哈希:hello"
-        if cmd in ("哈希", "hash", "sha"):
-            return f"SHA256({arg}) = {hashlib.sha256(arg.encode()).hexdigest()}"
-        if cmd in ("编码", "b64", "base64"):
-            return f"base64({arg}) = {base64.b64encode(arg.encode()).decode()}"
-        if cmd in ("解码", "unb64", "unbase64"):
-            try:
-                return f"解码结果 = {base64.b64decode(arg).decode()}"
-            except Exception:
-                return "解码失败：不是有效的 base64"
-        if cmd in ("大写", "upper"):
-            return arg.upper()
-        if cmd in ("小写", "lower"):
-            return arg.lower()
-        if cmd in ("反转", "reverse", "rev"):
-            return arg[::-1]
-
-    # 默认：回显 + 反转，让观众看到确实经过了处理
-    return f"收到「{t}」，长度 {len(t)} 字符；反转后是「{t[::-1]}」"
-
-# ---------- HTTP 服务（一般不用改） ----------
+# ---------- HTTP 服务 ----------
 
 def send_json(self, code, obj):
     body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -120,12 +97,13 @@ def send_json(self, code, obj):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        # 页面本身不敏感，直接给；真正要密码的是 /ask
         if self.path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(PAGE.encode("utf-8"))
+        elif self.path == "/info":
+            send_json(self, 200, target_info())
         else:
             self.send_error(404)
 
@@ -133,23 +111,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != "/ask":
             self.send_error(404)
             return
-
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length)
         data = urllib.parse.parse_qs(raw.decode("utf-8"))
 
-        # 优先从请求头 X-Auth 取密码，也允许表单字段 key（方便 curl）
         token = self.headers.get("X-Auth", "")
         if not token:
             token = data.get("key", [""])[0]
-
         if not hmac.compare_digest(token, SECRET):
             send_json(self, 401, {"reply": "密码错误或未提供"})
             return
 
         text = data.get("text", [""])[0]
         reply = respond(text)
-        send_json(self, 200, {"reply": reply})
+        send_json(self, 200, {"reply": reply, "cwd": display_cwd()})
 
     def log_message(self, fmt, *args):
         print("[访问]", self.client_address[0], fmt % args)
@@ -159,166 +134,194 @@ PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Linux 消息站</title>
+<title>remote shell</title>
 <style>
-  :root {
-    --bg1: #0b1120; --bg2: #111a30;
-    --card: rgba(255,255,255,.05);
-    --line: rgba(255,255,255,.10);
-    --txt: #e8edf6; --sub: #93a0bb;
-    --accent: #4da3ff; --green: #34d399; --cyan: #7dd3fc;
-  }
   * { margin:0; padding:0; box-sizing:border-box; }
   body {
     min-height:100vh; display:flex; align-items:center; justify-content:center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    background:
-      radial-gradient(900px 500px at 15% 10%, rgba(59,130,246,.22), transparent 60%),
-      radial-gradient(800px 500px at 90% 90%, rgba(16,185,129,.14), transparent 60%),
-      linear-gradient(160deg, var(--bg2), var(--bg1));
-    color: var(--txt); padding:24px;
+    background:#04070a; padding:18px;
+    font-family: "SF Mono", "Cascadia Code", "Consolas", "Courier New", monospace;
   }
-  .card {
-    width:100%; max-width:600px;
-    background: var(--card);
-    border:1px solid var(--line);
-    border-radius:22px; padding:30px 28px;
-    box-shadow: 0 40px 80px rgba(0,0,0,.5);
-    backdrop-filter: blur(14px);
-    animation: rise .5s ease;
+  .win {
+    width:100%; max-width:860px; height:min(760px, 94vh);
+    display:flex; flex-direction:column;
+    background:#050a05; border:1px solid #1c3a1c; border-radius:10px;
+    box-shadow:0 0 0 1px #0c1a0c, 0 30px 70px rgba(0,0,0,.7), 0 0 40px rgba(0,255,100,.06);
+    overflow:hidden;
   }
-  @keyframes rise { from { opacity:0; transform:translateY(14px);} to { opacity:1; transform:none;} }
-  .head { display:flex; align-items:center; gap:12px; margin-bottom:4px; }
-  .logo { width:38px; height:38px; border-radius:11px; display:flex; align-items:center; justify-content:center;
-          background:linear-gradient(135deg,#3b82f6,#2563eb); font-size:20px; box-shadow:0 6px 18px rgba(59,130,246,.4); }
-  .titles h1 { font-size:20px; font-weight:650; letter-spacing:.3px; }
-  .titles .status { font-size:12px; color:var(--sub); display:flex; align-items:center; gap:6px; margin-top:2px; }
-  .dot { width:8px; height:8px; border-radius:50%; background:var(--green); box-shadow:0 0 10px var(--green); animation:pulse 2s infinite; }
-  @keyframes pulse { 50% { opacity:.5; } }
-  .sub { color:var(--sub); font-size:13px; margin:6px 0 22px; }
+  .titlebar {
+    display:flex; align-items:center; gap:10px; padding:9px 14px;
+    background:#0a130a; border-bottom:1px solid #1c3a1c;
+  }
+  .d { width:12px; height:12px; border-radius:50%; display:inline-block; }
+  .d.r { background:#ff5f57; } .d.y { background:#febc2e; } .d.g { background:#28c840; }
+  .tl { display:flex; gap:7px; }
+  .ttl { font-size:12px; color:#4ade80; letter-spacing:.5px; }
+  .conn { margin-left:auto; font-size:11px; color:#16a34a; display:flex; align-items:center; gap:6px; }
+  .conn .blink { width:7px; height:7px; border-radius:50%; background:#22c55e; animation:blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity:.2; } }
 
-  .field { margin-bottom:14px; }
-  label { display:block; font-size:12px; color:var(--sub); margin:0 0 6px 2px; letter-spacing:.3px; }
-  .input-wrap { display:flex; gap:10px; align-items:stretch; }
-  input[type=password], input[type=text] {
-    width:100%; padding:12px 14px; border-radius:11px;
-    border:1px solid var(--line); background:rgba(6,10,20,.55); color:var(--txt);
-    font-size:14px; outline:none; transition:.15s;
+  .toolbar {
+    display:flex; flex-wrap:wrap; gap:6px; padding:8px 12px;
+    background:#070f07; border-bottom:1px solid #14301a;
   }
-  input:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(77,163,255,.16); }
-  button.primary {
-    padding:12px 24px; border:none; border-radius:11px; cursor:pointer;
-    background:linear-gradient(135deg,#3b82f6,#2563eb); color:#fff;
-    font-size:14px; font-weight:600; letter-spacing:.4px; transition:.15s; white-space:nowrap;
-    box-shadow:0 8px 20px rgba(37,99,235,.35);
+  .tb {
+    font-family:inherit; font-size:11px; color:#86efac; background:#0b1a0b;
+    border:1px solid #1d3d1d; border-radius:5px; padding:4px 9px; cursor:pointer; transition:.12s;
   }
-  button.primary:hover { filter:brightness(1.12); transform:translateY(-1px); }
-  button.primary:active { transform:translateY(1px); }
+  .tb:hover { background:#123a12; border-color:#2f9e4f; color:#bbf7d0; }
 
-  .chips { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 18px; }
-  .chip {
-    padding:8px 14px; border-radius:999px; font-size:13px; cursor:pointer; user-select:none;
-    background:rgba(255,255,255,.06); border:1px solid var(--line); color:#c9d4e8; transition:.15s;
-  }
-  .chip:hover { background:rgba(77,163,255,.20); border-color:var(--accent); color:#fff; transform:translateY(-1px); }
-  .chip:active { transform:translateY(1px); }
-  .chip.arg { border-style:dashed; color:var(--sub); }
-  .chip.arg:hover { color:#fff; }
+  .term { flex:1; overflow-y:auto; padding:12px 14px; font-size:13px; line-height:1.55; color:#b9f6ca; }
+  .term .out { white-space:pre-wrap; word-break:break-word; color:#9fe8b0; }
+  .term .cmdline { margin-top:6px; }
+  .term .prompt { color:#22c55e; font-weight:bold; }
+  .term .banner { color:#4ade80; }
+  .term::-webkit-scrollbar { width:10px; }
+  .term::-webkit-scrollbar-thumb { background:#12301a; border-radius:5px; }
 
-  .out-head { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--sub);
-              letter-spacing:.5px; margin:0 0 8px 2px; text-transform:uppercase; }
-  .out-head::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--cyan); }
-  #r {
-    padding:16px; border-radius:13px;
-    background:rgba(2,5,11,.6); border:1px solid var(--line);
-    font-family: "SF Mono", "Cascadia Code", Consolas, "Courier New", monospace;
-    font-size:13px; line-height:1.7; white-space:pre-wrap; word-break:break-word;
-    min-height:64px; color:var(--cyan);
+  .inputline { display:flex; align-items:center; gap:8px; padding:10px 14px;
+               background:#070f07; border-top:1px solid #14301a; }
+  .inputline .prompt { color:#22c55e; font-weight:bold; font-size:13px; white-space:nowrap; }
+  .inputline input {
+    flex:1; background:transparent; border:none; outline:none;
+    color:#eafff0; font-family:inherit; font-size:13px; caret-color:#22c55e;
   }
-  #r.err { color:#fca5a5; border-color:rgba(252,165,165,.35); }
+  #passline { display:none; }
 </style>
 </head>
 <body>
-  <div class="card">
-    <div class="head">
-      <div class="logo">🐧</div>
-      <div class="titles">
-        <h1>Linux 消息站</h1>
-        <div class="status"><span class="dot"></span>服务在线 · Windows ⇄ Linux</div>
-      </div>
-    </div>
-    <p class="sub">从 Windows 发一条指令，看 Linux 实时返回结果</p>
-
-    <div class="field">
-      <label for="p">🔑 访问密码</label>
-      <input id="p" type="password" placeholder="输入密码（首次验证后记住）" autocomplete="off">
+  <div class="win">
+    <div class="titlebar">
+      <span class="tl"><span class="d r"></span><span class="d y"></span><span class="d g"></span></span>
+      <span class="ttl" id="title">ssh root@target — 80×24</span>
+      <span class="conn"><span class="blink"></span>已连接</span>
     </div>
 
-    <div class="field">
-      <label for="t">⌨️ 指令</label>
-      <div class="input-wrap">
-        <input id="t" type="text" placeholder="输入指令，或点下面的按钮" autocomplete="off"
-               onkeydown="if(event.key==='Enter')go()">
-        <button class="primary" onclick="go()">发送</button>
-      </div>
+    <div class="toolbar" id="toolbar">
+      <button class="tb" onclick="exec('whoami')">whoami</button>
+      <button class="tb" onclick="exec('id')">id</button>
+      <button class="tb" onclick="exec('hostname')">hostname</button>
+      <button class="tb" onclick="exec('uname -a')">uname -a</button>
+      <button class="tb" onclick="exec('pwd')">pwd</button>
+      <button class="tb" onclick="exec('ls -la')">ls -la</button>
+      <button class="tb" onclick="exec('cd /')">cd /</button>
+      <button class="tb" onclick="exec('cd ~')">cd ~</button>
+      <button class="tb" onclick="exec('cat /etc/passwd')">cat /etc/passwd</button>
+      <button class="tb" onclick="exec('ip a')">ip a</button>
+      <button class="tb" onclick="exec('ss -tlnp')">ss -tlnp</button>
+      <button class="tb" onclick="exec('ps aux')">ps aux</button>
+      <button class="tb" onclick="exec('clear')">clear</button>
     </div>
 
-    <div class="chips">
-      <span class="chip" onclick="send('时间')">🕐 时间</span>
-      <span class="chip" onclick="send('你是谁')">💻 你是谁</span>
-      <span class="chip" onclick="send('状态')">📊 状态</span>
-      <span class="chip" onclick="send('负载')">📈 负载</span>
-      <span class="chip" onclick="send('进程')">⚙️ 进程</span>
-      <span class="chip" onclick="send('端口')">🔌 端口</span>
-      <span class="chip" onclick="send('IP')">🌐 IP</span>
-      <span class="chip" onclick="send('掷骰子')">🎲 掷骰子</span>
-      <span class="chip" onclick="send('帮助')">❓ 帮助</span>
-      <span class="chip arg" onclick="fill('哈希:')"># 哈希</span>
-      <span class="chip arg" onclick="fill('编码:')">🔤 编码</span>
-      <span class="chip arg" onclick="fill('反转:')">🔁 反转</span>
-      <span class="chip arg" onclick="fill('大写:')">🔠 大写</span>
-      <span class="chip arg" onclick="fill('小写:')">🔡 小写</span>
-    </div>
+    <div class="term" id="term"></div>
 
-    <div class="out-head">输出</div>
-    <div id="r">等待输入…</div>
+    <div class="inputline" id="passline">
+      <span class="prompt">passwd:</span>
+      <input id="p" type="password" placeholder="访问密码" autocomplete="off">
+    </div>
+    <div class="inputline">
+      <span class="prompt" id="prompt">root@target:~#</span>
+      <input id="in" type="text" autocomplete="off" spellcheck="false"
+             onkeydown="if(event.key==='Enter')exec()">
+    </div>
   </div>
 
 <script>
 let token = localStorage.getItem('token') || '';
+let promptStr = 'root@target:~#';
+let infoUser = 'root', infoHost = 'target';
+const NL = String.fromCharCode(10);
 
-async function ask(text){
-  const p = document.getElementById('p');
-  if(p.value){ token = p.value; localStorage.setItem('token', token); }
-  const r = document.getElementById('r');
-  if(!text || !text.trim()){ r.textContent = '请输入点什么…'; r.classList.add('err'); return; }
-  const res = await fetch('/ask', {
-    method:'POST',
-    headers:{'Content-Type':'application/x-www-form-urlencoded','X-Auth': token},
-    body:'text=' + encodeURIComponent(text)
+function setPrompt(cwd){
+  promptStr = infoUser + '@' + infoHost + ':' + cwd + '#';
+  document.getElementById('prompt').textContent = promptStr;
+}
+
+function print(text, cls){
+  const term = document.getElementById('term');
+  if(text === undefined || text === null || text === '') return;
+  text.split(NL).forEach(function(l){
+    const d = document.createElement('div');
+    d.className = cls || 'out';
+    d.textContent = l;
+    term.appendChild(d);
   });
-  const j = await res.json();
-  if(res.status === 401){
-    r.textContent = '密码错误或未输入密码';
-    r.classList.add('err');
-  } else {
-    r.textContent = j.reply;
-    r.classList.remove('err');
+  term.scrollTop = term.scrollHeight;
+}
+
+function printCmd(cmd){
+  const term = document.getElementById('term');
+  const d = document.createElement('div');
+  d.className = 'cmdline';
+  const s = document.createElement('span');
+  s.className = 'prompt';
+  s.textContent = promptStr;
+  d.appendChild(s);
+  d.appendChild(document.createTextNode(' ' + cmd));
+  term.appendChild(d);
+  term.scrollTop = term.scrollHeight;
+}
+
+function clearTerm(){ document.getElementById('term').innerHTML = ''; }
+
+async function exec(preset){
+  const p = document.getElementById('p');
+  if(p && p.value){ token = p.value; localStorage.setItem('token', token); }
+  const inp = document.getElementById('in');
+  const cmd = (preset !== undefined ? preset : inp.value).trim();
+  if(!cmd) return;
+  if(preset === undefined) inp.value = '';
+
+  if(cmd === 'clear'){ clearTerm(); return; }
+
+  printCmd(cmd);
+
+  if(!token){
+    document.getElementById('passline').style.display = 'flex';
+    document.getElementById('p').focus();
+    print('(需要访问密码)', 'banner');
+    return;
+  }
+
+  try {
+    const res = await fetch('/ask', {
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded','X-Auth': token},
+      body:'text=' + encodeURIComponent(cmd)
+    });
+    const j = await res.json();
+    if(res.status === 401){
+      print('密码错误或未提供', 'banner');
+    } else {
+      if(j.reply) print(j.reply);
+      if(j.cwd) setPrompt(j.cwd);
+    }
+  } catch(e) {
+    print('连接失败: ' + e.message, 'banner');
   }
 }
 
-function go(){ ask(document.getElementById('t').value); }
-
-function send(s){
-  document.getElementById('t').value = s;
-  ask(s);
+async function init(){
+  try {
+    const res = await fetch('/info');
+    const info = await res.json();
+    infoUser = info.user || 'root';
+    infoHost = info.host || 'target';
+    setPrompt(info.cwd || '~');
+    document.getElementById('title').textContent = 'ssh ' + infoUser + '@' + infoHost + ' — 80×24';
+    print('[+] 连接已建立', 'banner');
+    print('[+] 目标: ' + infoUser + '@' + infoHost, 'banner');
+    print('[+] 系统: ' + info.os + ' ' + info.kernel, 'banner');
+    print('[+] IP: ' + info.ip, 'banner');
+    print('[+] 运行时长: ' + info.uptime, 'banner');
+    print('[+] 已获取 shell 权限', 'banner');
+    print('');
+  } catch(e) {
+    print('无法连接目标', 'banner');
+  }
 }
 
-function fill(s){
-  const t = document.getElementById('t');
-  t.value = s;
-  t.focus();
-}
+init();
 </script>
 </body>
 </html>"""
@@ -327,7 +330,14 @@ if __name__ == "__main__":
     server = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"运行中：http://{HOST}:{PORT}")
     print(f"访问密码：{SECRET}")
-    print(f"Windows 用浏览器访问 http://<Linux的IP>:{PORT}")
+    if SECRET == "demo123":
+        print("警告：正在使用默认密码 demo123，请用 DEMO_SECRET 设置真实密码")
+    if HOST == "127.0.0.1":
+        print("本机已只监听 127.0.0.1，Windows 请用 SSH 隧道访问：")
+        print(f"  ssh -L {PORT}:127.0.0.1:{PORT} 用户名@<该机IP> -N")
+        print(f"  然后浏览器打开 http://127.0.0.1:{PORT}")
+    else:
+        print(f"Windows 演示访问：http://<该机IP>:{PORT}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
