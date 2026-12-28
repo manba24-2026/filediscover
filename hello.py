@@ -13,6 +13,7 @@ import hmac
 import os
 import socket
 import subprocess
+import threading
 import urllib.parse
 
 # 默认只监听本机 127.0.0.1，配合 SSH 隧道使用（端口不对外暴露）。
@@ -22,6 +23,10 @@ PORT = int(os.environ.get("PORT", "8000"))
 
 # 访问密码：从环境变量 DEMO_SECRET 读取
 SECRET = os.environ.get("DEMO_SECRET", "demo123")
+
+# 自动关闭：设为秒数后，程序到时间自动退出（0 = 不自动关闭）
+# 例：AUTO_CLOSE=60 python3 server.py  → 60 秒后自动停止
+AUTO_CLOSE = int(os.environ.get("AUTO_CLOSE", "60"))
 
 # 当前工作目录：cd 状态由服务端保存（每条命令都在新子进程里跑，所以不能靠子进程记住）
 HOME = os.path.expanduser("~")
@@ -338,6 +343,11 @@ if __name__ == "__main__":
         print(f"  然后浏览器打开 http://127.0.0.1:{PORT}")
     else:
         print(f"Windows 演示访问：http://<该机IP>:{PORT}")
+    if AUTO_CLOSE > 0:
+        print(f"将在 {AUTO_CLOSE} 秒后自动关闭")
+        timer = threading.Timer(AUTO_CLOSE, server.shutdown)
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
